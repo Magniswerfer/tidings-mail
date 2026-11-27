@@ -699,7 +699,9 @@ final class PassthroughScrollWebView: WKWebView {
     /// After the mail's own styles: newsletter templates often pin `html, body` to 100% of the
     /// window, which here is the web view's first, small height, so all but the first lines
     /// were cut off.
-    static let heightReset = "<style>html, body { height: auto !important; min-height: 0 !important; max-height: none !important; }</style>"
+    /// The clearing div: mail laid out in a floated table (`<table align="left">`, NYT's
+    /// newsletters) gives the body no height of its own, so only its first line showed.
+    static let heightReset = "<style>html, body { height: auto !important; min-height: 0 !important; max-height: none !important; }</style><div style=\"clear: both; height: 0; overflow: hidden;\"></div>"
 
     /// Serves `cid:` URLs from the message's own parts.
     final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
