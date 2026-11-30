@@ -73,6 +73,52 @@ import Testing
         #expect(try await f.sentOnServer().filter { $0.contains(message.messageID) }.count == 1)
     }
 
+    /// The pass that sent it died before the copy was filed (a dropped connection, the app
+    /// going away): the copy waits in the store, and the next pass files it.
+    @Test func aSentCopyThatWasntFiledIsFiledOnTheNextPass() async throws {
+        guard let f = try await fixture() else { return }
+        let message = f.message("Copy later")
+        try await f.store.db.write { db in
+            var copy = PendingSentCopy(accountID: "o", messageID: message.messageID, raw: MIMEBuilder.build(message), checkFromUID: nil)
+            try copy.insert(db)
+        }
+        try await f.sync.processOutbox()
+        #expect(try await f.sentOnServer().filter { $0.contains(message.messageID) }.count == 1)
+        #expect(try f.store.pendingSentCopies(accountID: "o").isEmpty)
+    }
+
+    /// An APPEND whose answer never came may have landed: the retry looks before filing again.
+    @Test func aRetriedSentCopyIsNotFiledTwice() async throws {
+        guard let f = try await fixture() else { return }
+        let message = f.message("Maybe filed")
+        let raw = MIMEBuilder.build(message)
+        let uidNext = try await MailSession.open(endpoint: f.endpoint, password: "tidings-test", profile: .iCloudSimulation) { session in
+            try await session.ensureMailbox("Sent")
+            let before = try await session.select("Sent", readOnly: true).uidNext
+            _ = try await session.append(to: "Sent", message: raw, flags: ["\\Seen"])
+            return before
+        }
+        try await f.store.db.write { db in
+            var copy = PendingSentCopy(accountID: "o", messageID: message.messageID, raw: raw, checkFromUID: uidNext)
+            copy.appendStarted = true
+            try copy.insert(db)
+        }
+        try await f.sync.processOutbox()
+        #expect(try await f.sentOnServer().filter { $0.contains(message.messageID) }.count == 1)
+        #expect(try f.store.pendingSentCopies(accountID: "o").isEmpty)
+    }
+
+    /// Sending and queueing the copy are one step: once it's out, the outbox is empty and
+    /// nothing is left waiting after a good pass.
+    @Test func sendingLeavesNoCopyWaiting() async throws {
+        guard let f = try await fixture() else { return }
+        let message = f.message("Clean pass")
+        try await f.sync.queue(message, sendAt: Date())
+        try await f.sync.processOutbox()
+        #expect(try f.store.pendingSentCopies(accountID: "o").isEmpty)
+        #expect(try await f.sentOnServer().filter { $0.contains(message.messageID) }.count == 1)
+    }
+
     @Test func replyMarksTheOriginalAnswered() async throws {
         guard let f = try await fixture() else { return }
         let original = try #require(try f.store.threads(mailbox: "INBOX").first { $0.latest.subject.contains("website") }?.latest)

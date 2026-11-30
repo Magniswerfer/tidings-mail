@@ -48,6 +48,15 @@ public enum MailSessionError: Error, CustomStringConvertible {
     /// No TLS to a host other than this machine: the password would go in the clear.
     case plaintextRefused
 
+    /// The connection ended before the server answered the command.
+    static let noTaggedResponse = "no tagged response"
+
+    /// The server answered NO or BAD: the command was refused, the connection is fine.
+    var isServerRefusal: Bool {
+        if case .commandFailed(_, let detail) = self { return detail != Self.noTaggedResponse }
+        return false
+    }
+
     public var description: String {
         switch self {
         case .commandFailed(let command, let detail): "\(command) failed: \(detail)"
@@ -265,7 +274,7 @@ public final class MailSession: Sendable {
             return result
         }
         guard let tagged else {
-            throw MailSessionError.commandFailed(command: name, detail: "no tagged response")
+            throw MailSessionError.commandFailed(command: name, detail: MailSessionError.noTaggedResponse)
         }
         guard case .ok(let text) = tagged.state else {
             throw MailSessionError.commandFailed(command: name, detail: String(describing: tagged.state))
@@ -402,7 +411,10 @@ public final class MailSession: Sendable {
                 return result
             }
         )
-        guard let state, case .ok(let text) = state else {
+        guard let state else {
+            throw MailSessionError.commandFailed(command: "APPEND", detail: MailSessionError.noTaggedResponse)
+        }
+        guard case .ok(let text) = state else {
             throw MailSessionError.commandFailed(command: "APPEND", detail: String(describing: state))
         }
         if case .uidAppend(let code) = text.code { return code.uids.min().rawValue }

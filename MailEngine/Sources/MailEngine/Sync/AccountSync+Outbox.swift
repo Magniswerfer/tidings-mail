@@ -72,6 +72,8 @@ extension AccountSync {
     /// Sends everything that's due. Runs on the sync loop's IMAP session (for the Sent copy and
     /// the \Answered flag); SMTP gets its own short-lived connection per message.
     func sendDue(_ session: MailSession) async throws {
+        // Copies an earlier pass couldn't file (a dropped connection, the app going away).
+        try await fileSentCopies(session)
         for listed in try store.dueOutbox(accountID: account.id) {
             // Re-read each one: while the previous message was being sent (an await), this one
             // may have been undone, edited or handed to the push server. Nothing awaits between
@@ -96,28 +98,84 @@ extension AccountSync {
                 continue
             }
 
-            // Sent. From here on nothing may re-send it: drop it from the outbox first.
-            try store.deleteOutboxItem(id: id)
+            // Sent. From here on nothing may re-send it: it leaves the outbox, and its Sent copy
+            // waits in the store until it's filed, in one step.
+            try store.recordSent(outboxID: id, copy: PendingSentCopy(accountID: account.id, messageID: message.messageID,
+                                                                    raw: raw, checkFromUID: sentBefore ?? nil))
             emit(.sent(outboxID: id))
+            try markOriginal(item)
+            try await fileSentCopies(session)
+        }
+    }
+
+    /// A copy that keeps failing (a message the server won't take) is given up after this many
+    /// tries; refusals are spaced out, so that's about four hours.
+    static let maxSentCopyAttempts = 8
+
+    /// Files the waiting Sent copies. A refused copy is kept for the next pass (up to
+    /// `maxSentCopyAttempts`); a failed connection or a cancellation ends the pass with the copy
+    /// still waiting, and the next pass checks Sent before filing it again.
+    func fileSentCopies(_ session: MailSession) async throws {
+        for listed in try store.pendingSentCopies(accountID: account.id, dueBy: Date()) {
+            var copy = listed
+            guard let id = copy.id else { continue }
             do {
-                try await fileSentCopy(raw: raw, messageID: message.messageID, sentPath: sentPath, policy: policy,
-                                       uidNextBefore: sentBefore ?? nil, session: session)
+                try await fileSentCopy(&copy, session: session)
+                try store.deleteSentCopy(id: id)
             } catch is CancellationError {
-                try markOriginal(item)
                 throw CancellationError()
-            } catch let error as MailSessionError {
-                // The server refused the copy (a full or missing Sent). The mail is out: a missing
-                // Sent copy mustn't also lose the \Answered mark, or hold up the rest of the queue.
-                SyncLog.info("sent \(id), but the server refused the Sent copy: \(error)")
             } catch {
-                // The connection itself failed: reconnect before the next item goes out, so it
-                // doesn't lose its Sent copy too.
-                SyncLog.info("sent \(id), but filing the Sent copy failed: \(error)")
-                try markOriginal(item)
+                copy.attempts += 1
+                copy.lastError = String(describing: error)
+                if copy.attempts >= Self.maxSentCopyAttempts {
+                    SyncLog.info("gave up filing the Sent copy of sent message \(id) after \(copy.attempts) tries: \(error)")
+                    try store.deleteSentCopy(id: id)
+                } else {
+                    try store.save(copy)
+                }
+                // The server refused it (a full Sent, a size limit): the rest can still go in.
+                // Anything else is the connection: reconnect first.
+                if (error as? MailSessionError)?.isServerRefusal == true {
+                    if copy.attempts < Self.maxSentCopyAttempts {
+                        // A refusal doesn't pass by itself in seconds: 1, 2, 4 … minutes.
+                        copy.retryAt = Date().addingTimeInterval(60 * pow(2, Double(copy.attempts - 1)))
+                        try store.save(copy)
+                    }
+                    SyncLog.info("the server refused the Sent copy of sent message \(id) (try \(copy.attempts)): \(error)")
+                    continue
+                }
+                SyncLog.info("filing the Sent copy of sent message \(id) failed (try \(copy.attempts)); retrying after reconnecting: \(error)")
                 throw error
             }
-            try markOriginal(item)
         }
+    }
+
+    /// Puts one copy in Sent unless the server already does (learned once, then remembered),
+    /// or an earlier try already did.
+    func fileSentCopy(_ copy: inout PendingSentCopy, session: MailSession) async throws {
+        let sentPath = try path(for: .sent) ?? Self.fallbackSentFolder
+        let checkFrom = copy.checkFromUID.flatMap { UInt32(exactly: $0) }
+        let stored = (try store.setting(Self.sentCopyKey, accountID: account.id)).flatMap(SentCopyPolicy.init)
+        let policy = if let stored { stored } else {
+            try await learnSentCopyPolicy(messageID: copy.messageID, sentPath: sentPath, uidNextBefore: checkFrom, session: session)
+        }
+        guard policy == .client else { return }
+        try await session.ensureMailbox(sentPath)
+        let uidNext = try await session.select(sentPath, readOnly: true).uidNext
+        if copy.appendStarted, let checkFrom,
+           try await sentHolds(copy.messageID, fromUID: checkFrom, session: session) { return }
+        // Remember where Sent stood, so a retry after an unanswered APPEND can look for it.
+        copy.appendStarted = true
+        copy.checkFromUID = uidNext.map(Int64.init)
+        try store.save(copy)
+        _ = try await session.append(to: sentPath, message: copy.raw, flags: ["\\Seen"])
+    }
+
+    /// Whether the selected Sent folder has the message from `fromUID` on. By FETCH, not SEARCH:
+    /// iCloud refuses `SEARCH HEADER`.
+    private func sentHolds(_ messageID: String, fromUID: UInt32, session: MailSession) async throws -> Bool {
+        let ids = try await session.fetchHeaderField("Message-ID", fromUID: fromUID)
+        return ids.values.contains { $0.contains(messageID) }
     }
 
     /// SMTP 4xx, timeouts and network errors (refused, offline) are retried with backoff; 5xx
@@ -135,18 +193,6 @@ extension AccountSync {
             item.state = .failed
         }
         try store.save(item)
-    }
-
-    /// Puts a copy in Sent unless the server already does (learned once, then remembered).
-    func fileSentCopy(raw: Data, messageID: String, sentPath: String, policy: SentCopyPolicy?,
-                      uidNextBefore: UInt32?, session: MailSession) async throws {
-        let policy = if let policy { policy } else {
-            try await learnSentCopyPolicy(messageID: messageID, sentPath: sentPath, uidNextBefore: uidNextBefore, session: session)
-        }
-        if policy == .client {
-            try await session.ensureMailbox(sentPath)
-            _ = try await session.append(to: sentPath, message: raw, flags: ["\\Seen"])
-        }
     }
 
     /// Watches Sent for the server's own copy of the message just sent, and remembers the answer.

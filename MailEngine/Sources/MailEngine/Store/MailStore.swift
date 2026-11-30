@@ -159,6 +159,7 @@ public final class MailStore: Sendable {
         registerHighlightTrainingMigrations(&m)
         registerReactionIndexMigrations(&m)
         registerStreamIndexMigrations(&m)
+        registerSentCopyMigrations(&m)
         return m
     }
 

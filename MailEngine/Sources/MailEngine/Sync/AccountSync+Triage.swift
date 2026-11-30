@@ -22,6 +22,16 @@ public enum TriageKind: Sendable, Hashable, Codable {
     case clearReadLater
 }
 
+extension TriageKind {
+    /// Inbox actions that have no business with Sent or Drafts.
+    var leavesOwnMailAlone: Bool {
+        switch self {
+        case .done, .snooze: true
+        default: false
+        }
+    }
+}
+
 /// Read Later: set aside to read in reader mode, out of the Inbox (SPEC §11).
 public let readLaterKeyword = "$TidingsReadLater"
 
@@ -135,6 +145,8 @@ extension AccountSync {
 
     private func performMove(_ kind: TriageKind, threadIDs: [String], from mailbox: String, learn: Bool) throws -> TriageChange? {
         let source: String = kind == .unsnooze ? try snoozedPath() : mailbox
+        // Done and Snooze are about the Inbox: they never take your own mail out of Sent or Drafts.
+        if kind.leavesOwnMailAlone, try isSentOrDrafts(source) { return nil }
         let localIDs = try store.localIDs(threadIDs: threadIDs, mailbox: source, accountID: account.id)
         guard !localIDs.isEmpty else { return nil }
         let snapshots = try store.snapshots(localIDs: localIDs)
@@ -156,6 +168,12 @@ extension AccountSync {
         signalWork()
         return TriageChange(id: changeID, accountID: account.id, kind: kind, threadCount: threadIDs.count,
                             snapshots: snapshots, addedFlags: plan.addFlags, removedFlags: plan.removeFlags)
+    }
+
+    private func isSentOrDrafts(_ path: String) throws -> Bool {
+        try store.mailboxStates(accountID: account.id).contains {
+            $0.path.caseInsensitiveCompare(path) == .orderedSame && ($0.role == .sent || $0.role == .drafts)
+        }
     }
 
     private func movePlan(for kind: TriageKind, from source: String, snapshots: [MessageSnapshot]) throws -> MovePlan? {

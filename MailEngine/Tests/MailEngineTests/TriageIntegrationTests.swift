@@ -44,6 +44,24 @@ import Testing
         return Fixture(sync: sync, store: store, endpoint: endpoint, dir: dir)
     }
 
+    /// A smart folder can show a conversation by your own reply in Sent. Done there acts on the
+    /// conversation's Inbox part, and never moves the reply out of Sent.
+    @Test func doneOutsideTheInboxLeavesYourReplyInSent() async throws {
+        guard let f = try await fixture() else { return }
+        let dinner = try f.thread("Middag")
+        #expect(try f.store.actionMailbox(threadID: dinner.threadID, accountID: "t", preferring: "INBOX") == "INBOX")
+        #expect(try f.store.actionMailbox(threadID: dinner.threadID, accountID: "t") == "INBOX", "newest mail that isn't in Sent")
+
+        let sentBefore = try await f.server("Sent").count
+        #expect(try await f.sync.perform(.done, threadIDs: [dinner.threadID], from: "Sent") == nil)
+        #expect(try await f.sync.perform(.snooze(until: nil), threadIDs: [dinner.threadID], from: "Sent") == nil)
+        try await f.sync.processPendingActions()
+        #expect(try await f.server("Sent").count == sentBefore)
+
+        // Trash is still yours to use on Sent.
+        #expect(try await f.sync.perform(.trash, threadIDs: [dinner.threadID], from: "Sent") != nil)
+    }
+
     /// A change the server refuses holds back only later changes to the same messages: Done on
     /// another conversation still goes through in the same pass.
     @Test func aRefusedChangeOnlyHoldsBackItsOwnMessages() async throws {

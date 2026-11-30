@@ -223,11 +223,20 @@ extension AppModel {
         var groups: [TriagePlace: [String]] = [:]
         for thread in targets {
             for account in onlyAccount.map({ [$0] }) ?? owners[thread.threadID] ?? [thread.latest.accountID] {
-                let place = TriagePlace(accountID: account, mailbox: mailbox ?? thread.latest.mailbox)
+                let place = TriagePlace(accountID: account, mailbox: mailbox ?? actionMailbox(of: thread, in: account))
                 groups[place, default: []].append(thread.threadID)
             }
         }
         return groups.map { TriageBatch(place: $0.key, threadIDs: $0.value) }
+    }
+
+    /// Where to act on a conversation shown outside its folder: not the folder of the message
+    /// on show, which in a smart folder can be your own reply in Sent, but the conversation's
+    /// Inbox part (or, out of the Inbox, its newest mail that isn't in Sent or Drafts).
+    private func actionMailbox(of thread: ThreadSummary, in accountID: String) -> String {
+        let preferring = selection == .snoozed ? nil : "INBOX"
+        return (try? store.actionMailbox(threadID: thread.threadID, accountID: accountID, preferring: preferring))
+            ?? thread.latest.mailbox
     }
 
     /// Runs the action on each account's server, collecting what Undo needs in `box`; an Undo

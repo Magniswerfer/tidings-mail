@@ -92,6 +92,24 @@ extension MailStore {
         }
     }
 
+    /// Where to act on a conversation seen outside its own folder (a smart folder, Snoozed): the
+    /// folder of its newest message that isn't in Sent or Drafts, `preferring` first when the
+    /// conversation has a message there. Nil when all of it is in Sent or Drafts.
+    ///
+    /// A smart folder shows a conversation by its newest match, which can be your own reply in
+    /// Sent; acting on that folder would archive the reply and leave the received mail behind.
+    public func actionMailbox(threadID: String, accountID: String, preferring: String? = nil) throws -> String? {
+        try db.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT mailbox FROM message
+                WHERE accountID = ? AND threadID = ? AND reactionTo IS NULL
+                  AND mailbox NOT IN (SELECT path FROM mailboxState WHERE accountID = ? AND role IN (?, ?))
+                ORDER BY mailbox = ? DESC, sortKey DESC LIMIT 1
+                """, arguments: [accountID, threadID, accountID, MailboxRole.sent.rawValue, MailboxRole.drafts.rawValue,
+                                 preferring ?? ""])
+        }
+    }
+
     /// Messages of the given threads in one mailbox (e.g. the INBOX part of a conversation).
     public func localIDs(threadIDs: [String], mailbox: String?, accountID: String) throws -> [Int64] {
         guard !threadIDs.isEmpty else { return [] }
